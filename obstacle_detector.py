@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import time
 
 import cv2
@@ -95,11 +96,32 @@ def _build_reference_from_arrays(
 
 
 class ObstacleDetector:
-    def __init__(self):
+    def __init__(self, enabled: bool | None = None):
         self.ref: ReferenceMaze | None = None
         self._streak: np.ndarray | None = None
         self._last_car_mask_ref: np.ndarray | None = None
         self._last_car_seen_t = 0.0
+        self.enabled = (
+            bool(getattr(config, "ENABLE_OBSTACLE_DETECTION", True))
+            if enabled is None
+            else bool(enabled)
+        )
+        if not self.enabled:
+            print("[Obstacle] Detection starts DISABLED (set ENABLE_OBSTACLE_DETECTION=True or press 'o' to enable).")
+
+    def set_enabled(self, enabled: bool) -> bool:
+        new_state = bool(enabled)
+        if new_state != self.enabled:
+            self.enabled = new_state
+            if self._streak is not None:
+                self._streak.fill(0)
+            self._last_car_mask_ref = None
+            self._last_car_seen_t = 0.0
+            print(f"[Obstacle] Detection {'ENABLED' if self.enabled else 'DISABLED'}.")
+        return self.enabled
+
+    def toggle_enabled(self) -> bool:
+        return self.set_enabled(not self.enabled)
 
     def clear_reference(self):
         self.ref = None
@@ -113,10 +135,13 @@ class ObstacleDetector:
         valid_mask = arena_mask.copy()
         captured_with_car = car_info is not None
         if car_info is not None:
+            blur_k, _ = _compute_preprocess_params(bgr.shape[0], bgr.shape[1])
             hull = compute_car_hull_pts(
                 car_info,
-                pad_px=max(3.0, 0.20 * car_info.radius_px),
+                pad_px=max(float(blur_k), 4.0),
                 base_scale=config.OBSTACLE_CAR_MASK_SCALE,
+                use_full_footprint=True,
+                margin_m=getattr(config, "OBSTACLE_CAR_MARGIN_M", 0.015),
             )
             cv2.fillConvexPoly(valid_mask, hull, 0)
             print("[Ref] Captured with car in frame — car footprint excluded (move car aside & press 'r' for 100% coverage).")
@@ -164,6 +189,70 @@ class ObstacleDetector:
         print(f"[Ref] Loaded reference from {path} ({bgr.shape[1]}x{bgr.shape[0]}, TapeW={2.0 * tape_half_w:.1f}px)")
         return self.ref
 
+    @staticmethod
+    def find_maze_image_path(folder: str = ".") -> str | None:
+        base = Path(folder)
+        for name in config.MAZE_IMAGE_CANDIDATES:
+            candidate = base / name
+            if candidate.is_file():
+                return str(candidate)
+        return None
+
+    def load_reference_from_image(
+        self,
+        img_path: str,
+        live_shape: tuple[int, int] | None = None,
+        src_to_dst_H: np.ndarray | None = None,
+    ) -> ReferenceMaze | None:
+        raw = cv2.imread(img_path, cv2.IMREAD_COLOR)
+        if raw is None or raw.size == 0:
+            print(f"[Ref] Could not read maze image: {img_path}")
+            return None
+
+        if live_shape is not None and src_to_dst_H is not None:
+            lh, lw = live_shape
+            bgr = cv2.warpPerspective(
+                raw,
+                src_to_dst_H,
+                (lw, lh),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(255, 255, 255),
+            )
+            ones = np.full(raw.shape[:2], 255, dtype=np.uint8)
+            arena_mask = cv2.warpPerspective(
+                ones, src_to_dst_H, (lw, lh), flags=cv2.INTER_NEAREST
+            )
+        else:
+            bgr = raw
+            arena_mask = np.full(raw.shape[:2], 255, dtype=np.uint8)
+
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        _, maze_mask = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY_INV)
+        maze_mask = cv2.bitwise_and(maze_mask, arena_mask)
+        valid_mask = arena_mask.copy()
+
+        dist = cv2.distanceTransform(maze_mask, cv2.DIST_L2, 5)
+        nz = dist[dist > 0]
+        tape_half_w = float(np.median(nz)) if nz.size > 0 else 4.0
+
+        self.ref = _build_reference_from_arrays(
+            bgr=bgr,
+            maze_mask=maze_mask,
+            arena_mask=arena_mask,
+            valid_mask=valid_mask,
+            tape_half_w=tape_half_w,
+            captured_with_car=False,
+        )
+        self._streak = np.zeros(bgr.shape[:2], dtype=np.uint8)
+        self._last_car_mask_ref = None
+        self._last_car_seen_t = 0.0
+        print(
+            f"[Ref] Loaded digital maze image '{img_path}' "
+            f"({bgr.shape[1]}x{bgr.shape[0]}, TapeW={2.0 * tape_half_w:.1f}px)"
+        )
+        return self.ref
+
     def detect(
         self,
         live_bgr: np.ndarray,
@@ -180,8 +269,38 @@ class ObstacleDetector:
         lh, lw = live_bgr.shape[:2]
         empty = np.zeros((rh, rw), dtype=np.uint8)
 
+        if not self.enabled:
+            if self._streak is not None and np.any(self._streak):
+                self._streak.fill(0)
+            self._last_car_mask_ref = None
+            self._last_car_seen_t = 0.0
+            dbg = None
+            if build_debug:
+                dbg = np.full((rh, rw, 3), 35, dtype=np.uint8)
+                cv2.putText(
+                    dbg,
+                    "OBSTACLE DETECTION OFF [o]",
+                    (16, max(32, rh // 2)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (0, 200, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+            aligned_out = live_bgr.copy() if (lh, lw) == (rh, rw) else ref.bgr.copy()
+            return ObstacleResult(
+                valid=True,
+                aligned_live_bgr=aligned_out,
+                path_blob_mask_ref=empty,
+                off_path_mask_ref=empty.copy(),
+                overlap_mask_ref=empty.copy(),
+                blobs=[],
+                l_gain=1.0,
+                diff_debug_bgr=dbg,
+            )
+
         if (lh, lw) != (rh, rw):
-            print(f"[Obstacle] Live frame {lw}x{lh} != ref {rw}x{rh}. Press 'r' to recapture.")
+            print(f"[Obstacle] Live frame {lw}x{lh} != ref {rw}x{rh}. Press 'm' (maze img) or 'r' (camera) to update ref.")
             return ObstacleResult(False, ref.bgr.copy(), empty, empty.copy(), empty.copy(), [], 1.0)
 
         if cam_status == "LOST" or H_ref_to_curr is None:
@@ -213,15 +332,16 @@ class ObstacleDetector:
             ek = odd_int(2 * ref.jitter_r + 3, minimum=3)
             in_bounds = cv2.erode(in_bounds, cv2.getStructuringElement(cv2.MORPH_RECT, (ek, ek)))
 
-        # Exclude the moving car hull (with brief hold if ArUco drops for a frame)
         now_t = time.monotonic()
         car_mask_ref = np.zeros((rh, rw), dtype=np.uint8)
         if car_info is not None:
             live_car = np.zeros((lh, lw), dtype=np.uint8)
             hull = compute_car_hull_pts(
                 car_info,
-                pad_px=max(2.0, 0.20 * car_info.radius_px),
+                pad_px=max(float(ref.blur_k), 4.0),
                 base_scale=config.OBSTACLE_CAR_MASK_SCALE,
+                use_full_footprint=True,
+                margin_m=getattr(config, "OBSTACLE_CAR_MARGIN_M", 0.015),
             )
             cv2.fillConvexPoly(live_car, hull, 255)
             car_mask_ref = (
@@ -237,21 +357,56 @@ class ObstacleDetector:
         check_mask = (ref.valid_mask > 0) & (in_bounds > 0) & (car_mask_ref == 0)
         live_lab = _blur_to_lab(aligned, ref.blur_k)
 
-        # Normalize global exposure/lighting drift using median brightness of visible white floor
+        # 2-point affine tone match: map reference L envelope [tape, floor] -> live [tape, floor].
         dilated_tape = cv2.dilate(ref.maze_mask, np.ones((5, 5), dtype=np.uint8))
         floor_sample = check_mask & (dilated_tape == 0)
-        if int(np.count_nonzero(floor_sample)) >= 200:
-            ref_med = float(np.median(ref.lab[:, :, 0][floor_sample]))
-            live_med = float(np.median(live_lab[:, :, 0][floor_sample]))
-            l_gain = float(np.clip(ref_med / max(live_med, 1.0), config.GAIN_CLAMP_MIN, config.GAIN_CLAMP_MAX))
-        else:
-            l_gain = 1.0
 
-        live_L = np.clip(live_lab[:, :, 0].astype(np.float32) * l_gain, 0.0, 255.0).astype(np.uint8)
+        erode_r = max(1, min(3, int(round(0.4 * ref.tape_half_w))))
+        ek_t = 2 * erode_r + 1
+        tape_core = cv2.erode(
+            ref.maze_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek_t, ek_t))
+        )
+        tape_sample = check_mask & (tape_core > 0)
+        if int(np.count_nonzero(tape_sample)) < 50:
+            tape_sample = check_mask & (ref.maze_mask > 0)
 
-        # Per-pixel gap outside local [min, max] reference envelope (cancels 1-2 px edge jitter)
-        diff_bright = cv2.subtract(live_L, ref.lab_hi[:, :, 0])
-        diff_dark = cv2.subtract(ref.lab_lo[:, :, 0], live_L)
+        has_floor = int(np.count_nonzero(floor_sample)) >= 200
+        has_tape = int(np.count_nonzero(tape_sample)) >= 50
+
+        ref_L_ch = ref.lab[:, :, 0]
+        live_L = live_lab[:, :, 0]
+        ref_lo_L = ref.lab_lo[:, :, 0]
+        ref_hi_L = ref.lab_hi[:, :, 0]
+        l_gain = 1.0
+
+        if has_floor and has_tape:
+            ref_floor = float(np.median(ref_L_ch[floor_sample]))
+            live_floor = float(np.median(live_L[floor_sample]))
+            ref_tape = float(np.percentile(ref_L_ch[tape_sample], 30))
+            live_tape = float(np.percentile(live_L[tape_sample], 30))
+            ref_span = ref_floor - ref_tape
+            live_span = live_floor - live_tape
+            if ref_span >= 40.0 and live_span >= 30.0:
+                l_gain = float(np.clip(live_span / ref_span, 0.35, 1.50))
+                ref_lo_L = np.clip(
+                    live_tape + (ref_lo_L.astype(np.float32) - ref_tape) * l_gain, 0.0, 255.0
+                ).astype(np.uint8)
+                ref_hi_L = np.clip(
+                    live_tape + (ref_hi_L.astype(np.float32) - ref_tape) * l_gain, 0.0, 255.0
+                ).astype(np.uint8)
+            else:
+                l_gain = float(np.clip(live_floor / max(ref_floor, 1.0), 0.35, 1.50))
+                ref_lo_L = np.clip(ref_lo_L.astype(np.float32) * l_gain, 0.0, 255.0).astype(np.uint8)
+                ref_hi_L = np.clip(ref_hi_L.astype(np.float32) * l_gain, 0.0, 255.0).astype(np.uint8)
+        elif has_floor:
+            ref_floor = float(np.median(ref_L_ch[floor_sample]))
+            live_floor = float(np.median(live_L[floor_sample]))
+            l_gain = float(np.clip(live_floor / max(ref_floor, 1.0), 0.35, 1.50))
+            ref_lo_L = np.clip(ref_lo_L.astype(np.float32) * l_gain, 0.0, 255.0).astype(np.uint8)
+            ref_hi_L = np.clip(ref_hi_L.astype(np.float32) * l_gain, 0.0, 255.0).astype(np.uint8)
+
+        diff_bright = cv2.subtract(live_L, ref_hi_L)
+        diff_dark = cv2.subtract(ref_lo_L, live_L)
         diff_a = cv2.max(
             cv2.subtract(ref.lab_lo[:, :, 1], live_lab[:, :, 1]),
             cv2.subtract(live_lab[:, :, 1], ref.lab_hi[:, :, 1]),
@@ -262,10 +417,20 @@ class ObstacleDetector:
         )
         diff_ab = np.hypot(diff_a.astype(np.float32), diff_b.astype(np.float32))
 
-        ref_lo_f = np.maximum(ref.lab_lo[:, :, 0].astype(np.float32), 1.0)
+        ref_lo_f = np.maximum(ref_lo_L.astype(np.float32), 1.0)
         l_ratio = live_L.astype(np.float32) / ref_lo_f
 
-        ab_hit = diff_ab >= config.LAB_AB_THRESH
+        shadow_ab_max = float(getattr(config, "SHADOW_AB_MAX", 28.0))
+        is_blue_shift = live_lab[:, :, 2] < ref.lab_lo[:, :, 2]
+        cool_shadow = (
+            (ref_lo_L >= 120)
+            & (live_L < ref_lo_L)
+            & (l_ratio > config.SHADOW_RATIO_MAX)
+            & is_blue_shift
+            & (diff_ab < shadow_ab_max)
+            & (diff_a <= 8)
+        )
+        ab_hit = (diff_ab >= config.LAB_AB_THRESH) & (~cool_shadow)
         bright_hit = diff_bright >= config.BRIGHT_L_THRESH
         dark_hit = (diff_dark >= config.DARK_L_THRESH) & (l_ratio <= config.SHADOW_RATIO_MAX)
 
@@ -277,7 +442,6 @@ class ObstacleDetector:
         raw_mask = cv2.morphologyEx(raw_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ck, ck)))
         raw_mask[~check_mask] = 0
 
-        # Temporal persistence (prevents flicker & leaves no trailing ghost behind the car)
         if self._streak is None or self._streak.shape != (rh, rw):
             self._streak = np.zeros((rh, rw), dtype=np.uint8)
         self._streak = np.where(
@@ -330,7 +494,6 @@ class ObstacleDetector:
         diff_debug_bgr = None
         if build_debug:
             dbg = np.zeros((rh, rw, 3), dtype=np.uint8)
-            # B = brighter-than-ref (white on black), G = color diff (ab), R = darker-than-ref (shadow-filtered)
             dbg[:, :, 0] = np.clip(diff_bright.astype(np.float32) * 3.0, 0, 255).astype(np.uint8)
             dbg[:, :, 1] = np.clip(diff_ab * 4.0, 0, 255).astype(np.uint8)
             dbg[:, :, 2] = np.clip((diff_dark * dark_hit).astype(np.float32) * 2.0, 0, 255).astype(np.uint8)

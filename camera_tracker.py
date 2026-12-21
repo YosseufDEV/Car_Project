@@ -303,6 +303,18 @@ class CameraTracker:
             return None, 0.0, "NO_REF"
 
         h, w = curr_gray.shape
+        if (
+            self.ref_gray is None
+            or self.ref_gray.shape != (h, w)
+            or self.prev_gray is None
+            or self.prev_gray.shape != (h, w)
+        ):
+            self.prev_gray = curr_gray.copy()
+            self.prev_pts = self._extract_corners(
+                curr_gray, build_background_feature_mask((h, w), arena_mask, car_info), car_info
+            )
+            return None, 0.0, "LOST"
+
         deadband_px = max(0.35, 0.0005 * float(min(h, w)))
         bg_mask = build_background_feature_mask((h, w), arena_mask, car_info)
         H_old_ref = self.H_ref_to_curr.copy()

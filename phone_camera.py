@@ -14,9 +14,16 @@ import urllib.request
 import cv2
 import numpy as np
 
+def _normalize_connect_host(host: str) -> str:
+    cleaned = (host or "").strip()
+    if cleaned in ("", "0.0.0.0", "::", "*"):
+        return "127.0.0.1"
+    return cleaned
+
+
 try:
     import config
-    DEFAULT_HOST = getattr(config, "HOST", "127.0.0.1")
+    DEFAULT_HOST = _normalize_connect_host(getattr(config, "HOST", "127.0.0.1"))
     DEFAULT_PORT = int(getattr(config, "PORT", 5005))
 except ImportError:
     DEFAULT_HOST = "127.0.0.1"
